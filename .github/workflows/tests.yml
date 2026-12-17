@@ -1,0 +1,156 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.9', '3.14']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        if: matrix.python-version == '3.9'
+        run: python -m unittest discover -s tests -v
+      - name: Check out network-cutover-closeout-checker
+        if: matrix.python-version == '3.9'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-closeout-checker
+          ref: d611e0eb90d5fe7e14883d74dc63a15074839b43 # v1.0.0
+          path: upstream/closeout
+          persist-credentials: false
+      - name: Check out network-change-window-planner
+        if: matrix.python-version == '3.9'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-change-window-planner
+          ref: 2abbe80f1863288e02977e9ae9e4067ff9bd13a0 # v1.0.0
+          path: upstream/planner
+          persist-credentials: false
+      - name: Check out network-rollback-rehearsal
+        if: matrix.python-version == '3.9'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-rollback-rehearsal
+          ref: d793c77c6fbf44bac3e944e56835e553e9cbe556 # v1.0.0
+          path: upstream/rollback
+          persist-credentials: false
+      - name: Check out network-cutover-check-evaluator
+        if: matrix.python-version == '3.9'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: iamsamrz/network-cutover-check-evaluator
+          ref: aaed47aaea8abb42d4e46bf53142d44158877d30 # v1.0.0
+          path: upstream/evaluator
+          persist-credentials: false
+      - name: Replay both two-site retry windows
+        if: matrix.python-version == '3.9'
+        shell: bash
+        run: |
+          python upstream/closeout/closeout.py --handoff upstream/closeout/examples/handoff-open-items.json \
+            --followup upstream/closeout/examples/recovered-recovery.json --format json > "$RUNNER_TEMP/closeout.json"
+          python upstream/rollback/rehearsal.py upstream/rollback/examples/restored.json > "$RUNNER_TEMP/rollback.json"
+          python upstream/evaluator/evaluator.py --rules examples/check-rules.json \
+            --observations examples/check-observations.json --at 2026-12-19T22:59:00-05:00 > "$RUNNER_TEMP/checks.json"
+          diff -u examples/closeout-report.json "$RUNNER_TEMP/closeout.json"
+          diff -u examples/rollback-report.json "$RUNNER_TEMP/rollback.json"
+          diff -u examples/checks.json "$RUNNER_TEMP/checks.json"
+          for case in short corrected; do
+            case "$case" in
+              short) expected_exit=1; status=blocked; slack=-600 ;;
+              corrected) expected_exit=0; status=ready_for_retry; slack=0 ;;
+            esac
+            plan="$RUNNER_TEMP/$case-plan.json"
+            result=0
+            python upstream/planner/planner.py "examples/$case-plan.json" > "$plan" || result=$?
+            test "$result" -eq "$expected_exit"
+            diff -u "examples/$case-report.json" "$plan"
+            args=(--closeout "$RUNNER_TEMP/closeout.json" --plan "$plan"
+                  --rollback "$RUNNER_TEMP/rollback.json" --checks "$RUNNER_TEMP/checks.json")
+            result=0
+            python retry.py "${args[@]}" --format json > "$RUNNER_TEMP/$case-retry.json" || result=$?
+            test "$result" -eq "$expected_exit"
+            jq -e --arg status "$status" --argjson count "$expected_exit" --argjson slack "$slack" \
+              '.status == $status and ( .blockers | length ) == $count and .rollback_slack_seconds == $slack' \
+              "$RUNNER_TEMP/$case-retry.json"
+            result=0
+            python retry.py "${args[@]}" --format markdown >> "$GITHUB_STEP_SUMMARY" || result=$?
+            test "$result" -eq "$expected_exit"
+            printf '\n' >> "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Run unit tests with coverage
+        if: matrix.python-version == '3.14'
+        run: |
+          python -m pip install 'coverage==7.15.4'
+          python -m coverage run -m unittest discover -s tests -v
+          python -m coverage combine
+          python -m coverage json -o coverage.json
+          {
+            echo '### Cutover retry readiness checker line and branch coverage'
+            echo '~~~text'
+            python -m coverage report -m
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        if: matrix.python-version == '3.14'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: coverage
+          path: coverage.json
+          if-no-files-found: error
+      - name: Enforce 95% coverage minimum
+        if: matrix.python-version == '3.14'
+        run: |
+          percent=$(jq -er '.totals.percent_covered | numbers' coverage.json)
+          if ! jq -en --argjson percent "$percent" '$percent >= 95' >/dev/null; then
+            echo "::error::Coverage is $percent%, below the 95% minimum."
+            exit 1
+          fi
+          echo "Coverage is $percent%, meeting the 95% minimum."
+
+  publish-coverage:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: tests
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: coverage-badge
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: coverage
+      - name: Update badge data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')
+          if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
+            echo 'Skipping badge publication for a superseded commit.'
+            exit 0
+          fi
+
+          badge=$(jq -ce '
+            .totals
+            | select(.percent_covered | type == "number" and . >= 0 and . <= 100)
+            | {schemaVersion: 1, label: "coverage",
+               message: (.percent_covered_display + "%"),
+               color: (if .percent_covered >= 90 then "brightgreen"
+                       elif .percent_covered >= 75 then "yellowgreen"
+                       else "orange" end)}
+          ' coverage.json)
+          file_sha=$(gh api "repos/$GITHUB_REPOSITORY/contents?ref=coverage-badge" --jq '.[] | select(.name == "coverage-badge.json") | .sha')
+          jq -nc --arg badge "$badge" --arg sha "$file_sha" '
+            {branch: "coverage-badge", message: "Update coverage badge", content: (($badge + "\n") | @base64)}
+            + (if $sha == "" then {} else {sha: $sha} end)
+          ' | gh api --method PUT "repos/$GITHUB_REPOSITORY/contents/coverage-badge.json" --input -
